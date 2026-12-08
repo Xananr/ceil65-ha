@@ -70,11 +70,21 @@ presence_thd[0] = 1000
 
 结论：当前固件不伪造「有人/无人」，只暴露「雷达字节数」「雷达最后一行」「雷达有数据」三个诊断实体，等协议破解后再加。
 
+## 首次使用：WiFi 配置
+
+WiFi **不写死在固件里**，运行时配置、存 NVS。
+
+1. 上电后如果没保存过 WiFi（或连不上），设备会自动开热点 **`ceil65-setup`**（开放网络）。
+2. 手机连上热点，一般会直接弹出配置页；没弹就浏览器打开 `http://192.168.4.1/`。
+3. 填 SSID、密码、MQTT broker，保存后自动重启并连路由器。
+
+连不上路由器时也会回落热点，**不会因为填错 WiFi 变砖**。
+
+也可以编译前放一份出厂默认：复制 `src/secrets.example.h` 为 `src/secrets.h` 填好（该文件不进仓库）。没有也能编译。
+
 ## HA 接入
 
 MQTT + 自动发现，无需手写 YAML。
-
-首次使用：设备起来后浏览器打开 `http://<设备IP>/config`，填 MQTT broker 地址与账号，保存自动重启。之后也可以在 HA 里通过设备页的「配置」入口重新访问。
 
 Base topic：`ceil65/`
 
@@ -124,7 +134,7 @@ esptool --chip esp32c3 --port /dev/cu.wchusbserial2110 --baud 460800 \
   0x10000 .pio/build/ceil65/firmware.bin
 ```
 
-凭据：复制 `src/secrets.example.h` 为 `src/secrets.h` 填入 WiFi。
+凭据：`src/secrets.h` 是**可选**的出厂默认 WiFi，模板见 `src/secrets.example.h`。不加也行，首次开机进配置热点。
 
 ## 市电监测原理与校正
 

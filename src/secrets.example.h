@@ -1,5 +1,5 @@
-// 复制为 secrets.h 后填入真实值；secrets.h 已被 .gitignore 排除
+// 可选：复制为 secrets.h 填入出厂默认 WiFi。
+// 不提供也能编译 —— 首次开机会自动进 "ceil65-setup" 热点让你配。
 #pragma once
-#define WIFI_SSID       "your-ssid"
-#define WIFI_PASS_A     "your-password"
-#define WIFI_PASS_B     ""
+#define WIFI_SSID  "your-ssid"
+#define WIFI_PASS  "your-password"

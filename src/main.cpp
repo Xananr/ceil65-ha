@@ -36,15 +36,18 @@
 #include <Update.h>
 #include <Preferences.h>
 #include <ESPmDNS.h>
-#include "secrets.h"
+#include <DNSServer.h>
+
+// 出厂默认 WiFi 是可选的：有 secrets.h 就用里面的，没有就首次开机进配置热点
+#if __has_include("secrets.h")
+  #include "secrets.h"
+#else
+  #define WIFI_SSID  ""
+  #define WIFI_PASS  ""
+#endif
 
 #define FW_VERSION "1.0.0"
-
-// ------------------------------------------------------------------ 凭据
-// WiFi 凭据在 src/secrets.h（不进仓库）；模板见 secrets.example.h
-static const char WIFI_SSID_C[] = WIFI_SSID;
-static const char WIFI_PASS_A_C[] = WIFI_PASS_A;
-static const char WIFI_PASS_B_C[] = WIFI_PASS_B;
+#define AP_SSID    "ceil65-setup"
 
 // ------------------------------------------------------------------ 引脚
 static const int PIN_COLD = 4;
@@ -100,6 +103,9 @@ struct Cfg {
   uint8_t  radarRx;     // 0..21
   uint8_t  radarTx;     // 0..21，>=200 表示不发送
   uint32_t radarBaud;   // 9600..921600
+  // WiFi：运行时配置，存 NVS
+  char wSsid[33];
+  char wPass[65];
 };
 Cfg cfg;
 Preferences prefs;
@@ -108,6 +114,8 @@ WiFiClient net;
 PubSubClient mqtt(net);
 WebServer web(80);
 HardwareSerial Radar(1);
+DNSServer dns;
+bool apMode = false;
 
 // ------------------------------------------------------------------ 小工具
 String topic(const char *suffix) { return String("ceil65/") + suffix; }
@@ -497,8 +505,14 @@ void sendStatus() {
   String h = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>";
   h += "<style>body{font-family:-apple-system,sans-serif;max-width:520px;margin:24px auto;padding:0 16px;line-height:1.7}</style>";
   h += "<h2>吸顶灯 ceil65</h2>";
-  h += "<p>固件 " + String(FW_VERSION) + "<br>IP " + WiFi.localIP().toString() +
-       "<br>RSSI " + String(WiFi.RSSI()) + " dBm</p>";
+  if (apMode) {
+    h += "<p><b>配置模式</b>（未连上路由器）<br>热点 " AP_SSID " · IP " +
+         WiFi.softAPIP().toString() + "</p>";
+  } else {
+    h += "<p>已连接 " + String(cfg.wSsid) + "<br>IP " + WiFi.localIP().toString() +
+         "<br>RSSI " + String(WiFi.RSSI()) + " dBm</p>";
+  }
+  h += "<p>固件 " + String(FW_VERSION) + "</p>";
   h += "<p>灯：" + String(lightOn ? "开" : "关") + " / 亮度 " + String(bright) +
        " / " + String(kelvin) + "K</p>";
   h += "<p>市电：" + String(mainsPresent ? "有" : "无") + " / " + String(mainsHz, 2) +
@@ -516,7 +530,11 @@ void sendConfigPage() {
   String h = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>";
   h += "<style>body{font-family:-apple-system,sans-serif;max-width:520px;margin:24px auto;padding:0 16px}"
        "label{display:block;margin:10px 0 4px}input{width:100%;padding:6px;box-sizing:border-box}</style>";
-  h += "<h2>MQTT 配置</h2><form method=POST action='/config'>";
+  h += "<h2>配置</h2><form method=POST action='/config'>";
+  h += "<h3>WiFi</h3>";
+  h += "<label>SSID</label><input name=wssid value='" + String(cfg.wSsid) + "'>";
+  h += "<label>密码（留空=不改）</label><input name=wpass type=password value=''>";
+  h += "<h3>MQTT</h3>";
   h += "<label>Broker 地址</label><input name=host value='" + String(cfg.host) + "' placeholder='192.168.x.x'>";
   h += "<label>端口</label><input name=port value='" + String(cfg.port) + "'>";
   h += "<label>用户名（可空）</label><input name=user value='" + String(cfg.user) + "'>";
@@ -549,7 +567,14 @@ void setupWeb() {
     if (rtx == RADAR_TX_NONE || radarPinAllowed(rtx)) cfg.radarTx = (uint8_t)rtx;
     for (uint32_t x : RADAR_BAUDS) if (x == rb) cfg.radarBaud = rb;
 
+    String wssid = web.arg("wssid");
+    String wpass = web.arg("wpass");
+    if (wssid.length()) strncpy(cfg.wSsid, wssid.c_str(), sizeof(cfg.wSsid) - 1);
+    if (wpass.length()) strncpy(cfg.wPass, wpass.c_str(), sizeof(cfg.wPass) - 1);
+
     prefs.begin("ceil65", false);
+    prefs.putString("w_ssid", cfg.wSsid);
+    prefs.putString("w_pass", cfg.wPass);
     prefs.putString("host", cfg.host);
     prefs.putUShort("port", cfg.port);
     prefs.putString("user", cfg.user);
@@ -609,23 +634,36 @@ void setupWeb() {
 }
 
 // ------------------------------------------------------------------ WiFi
-void wifiConnect() {
-  const char *passes[2] = {WIFI_PASS_A_C, WIFI_PASS_B_C};
-  int tries = (WIFI_PASS_B_C[0] ? 2 : 1);
+void startAp() {
+  apMode = true;
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID);
+  delay(200);
+  dns.start(53, "*", WiFi.softAPIP());
+  Serial.printf("[wifi] 进入配置模式，热点 %s，打开 http://%s/\n",
+                AP_SSID, WiFi.softAPIP().toString().c_str());
+}
+
+// 返回 true 表示已连上路由器
+bool wifiConnect() {
+  if (cfg.wSsid[0] == 0) {
+    Serial.println("[wifi] 没有保存的 WiFi");
+    startAp();
+    return false;
+  }
   WiFi.mode(WIFI_STA);
   WiFi.setHostname(cfg.name);
-  for (int k = 0; k < tries; k++) {
-    WiFi.begin(WIFI_SSID_C, passes[k]);
-    Serial.printf("[wifi] try password #%d", k + 1);
-    for (int i = 0; i < 40 && WiFi.status() != WL_CONNECTED; i++) { delay(500); Serial.print('.'); }
-    Serial.println();
-    if (WiFi.status() == WL_CONNECTED) {
-      Serial.printf("[wifi] connected, password #%d, ip=%s\n", k + 1,
-                    WiFi.localIP().toString().c_str());
-      return;
-    }
+  WiFi.begin(cfg.wSsid, cfg.wPass);
+  Serial.printf("[wifi] 连接 %s", cfg.wSsid);
+  for (int i = 0; i < 50 && WiFi.status() != WL_CONNECTED; i++) { delay(500); Serial.print('.'); }
+  Serial.println();
+  if (WiFi.status() == WL_CONNECTED) {
+    Serial.printf("[wifi] 已连接 %s\n", WiFi.localIP().toString().c_str());
+    return true;
   }
-  Serial.println("[wifi] 两套密码都没连上，只能在局域网里手动排查");
+  Serial.println("[wifi] 连接失败，回落到配置热点");
+  startAp();
+  return false;
 }
 
 // ------------------------------------------------------------------ setup
@@ -643,6 +681,8 @@ void setup() {
   cfg.radarRx   = prefs.getUChar("r_rx", RADAR_RX);
   cfg.radarTx   = prefs.getUChar("r_tx", RADAR_TX);
   cfg.radarBaud = prefs.getULong("r_baud", 115200);
+  strncpy(cfg.wSsid, prefs.getString("w_ssid", WIFI_SSID).c_str(), sizeof(cfg.wSsid) - 1);
+  strncpy(cfg.wPass, prefs.getString("w_pass", WIFI_PASS).c_str(), sizeof(cfg.wPass) - 1);
   prefs.end();
   if (!radarPinAllowed(cfg.radarRx)) cfg.radarRx = RADAR_RX;
   if (cfg.radarTx < 200 && !radarPinAllowed(cfg.radarTx)) cfg.radarTx = RADAR_TX_NONE;
@@ -662,29 +702,37 @@ void setup() {
   radarInit();
 
   wifiConnect();
-  MDNS.begin(cfg.name);
-
-  ArduinoOTA.setHostname(cfg.name);
-  ArduinoOTA.onStart([]() { Serial.println("[ota] begin"); });
-  ArduinoOTA.onEnd([]() { Serial.println("[ota] end"); });
-  ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[ota] err %d\n", e); });
-  ArduinoOTA.begin();
+  if (!apMode) {
+    MDNS.begin(cfg.name);
+    ArduinoOTA.setHostname(cfg.name);
+    ArduinoOTA.onStart([]() { Serial.println("[ota] begin"); });
+    ArduinoOTA.onEnd([]() { Serial.println("[ota] end"); });
+    ArduinoOTA.onError([](ota_error_t e) { Serial.printf("[ota] err %d\n", e); });
+    ArduinoOTA.begin();
+  } else {
+    Serial.println("[net] OTA/mDNS 在配置模式下不可用，先用网页 /config 配好 WiFi");
+  }
 
   mqtt.setServer(cfg.host, cfg.port);
   mqtt.setBufferSize(1024);
   mqtt.setCallback(onMqtt);
 
   setupWeb();
-  Serial.printf("[net] http://%s/  /config  /update  OTA+mDNS 名 %s\n",
-                WiFi.localIP().toString().c_str(), cfg.name);
+  if (apMode) {
+    Serial.printf("[net] http://%s/  /config  /update\n", WiFi.softAPIP().toString().c_str());
+  } else {
+    Serial.printf("[net] http://%s/  /config  /update  OTA+mDNS 名 %s\n",
+                  WiFi.localIP().toString().c_str(), cfg.name);
+  }
 }
 
 // ------------------------------------------------------------------ loop
 void loop() {
   ArduinoOTA.handle();
   web.handleClient();
+  if (apMode) dns.processNextRequest();
 
-  if (WiFi.status() != WL_CONNECTED) {
+  if (!apMode && WiFi.status() != WL_CONNECTED) {
     static unsigned long lastWifi = 0;
     if (millis() - lastWifi > 15000) { lastWifi = millis(); WiFi.reconnect(); }
   }
