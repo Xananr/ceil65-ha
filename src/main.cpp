@@ -37,6 +37,7 @@
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include <DNSServer.h>
+#include <esp_ota_ops.h>
 #include "logic.h"
 
 // 出厂默认 WiFi 是可选的：有 secrets.h 就用里面的，没有就首次开机进配置热点
@@ -47,9 +48,25 @@
   #define WIFI_PASS  ""
 #endif
 
-#define FW_VERSION  "1.1.0"
+#define FW_VERSION  "1.2.0"
 #define BUILD_STAMP __DATE__ " " __TIME__
 #define AP_SSID     "ceil65-setup"
+
+// ------------------------------------------------------------------ OTA 回滚
+// Arduino core 的 initArduino() 会在 setup() 之前跑：
+//   运行分区状态 == PENDING_VERIFY → 调 verifyOta()（weak，默认 return true）
+//   → 立刻 esp_ota_mark_app_valid_cancel_rollback()
+// 结果：新固件只要能进 setup 就被判“有效”，bootloader 的回滚机制等于被关掉
+//（本套 bootloader 其实是 CONFIG_BOOTLOADER_APP_ROLLBACK_ENABLE=y 的）。
+//
+// 这里用 core 留的钩子把确认时机接回本固件：
+//   返回 true = 推迟确认，由本固件自检通过后自己调 mark_valid。
+//   若自检失败/中途崩溃/断电，bootloader 下次启动会把该分区判失败并回滚到旧固件。
+extern "C" bool verifyRollbackLater() { return true; }
+
+// 自检窗口：跑满这么久且主循环一直在转，才认为新固件可用。
+// 太短容易被通电抖动误判，太长则 OTA 后立刻断电会被回滚。
+#define OTA_CONFIRM_MS 15000
 
 // ------------------------------------------------------------------ 引脚
 using ceil65::PIN_COLD;
@@ -527,8 +544,13 @@ void sendStatus() {
        String((int)cfg.radarTx) + (cfg.radarTx >= 200 ? "（只收不发）" : "") + " @ " +
        String(cfg.radarBaud) + "</p>";
   h += "<p>雷达字节：" + String(radarBytes) + "<br>最后一行：" + String(radarLast) + "</p>";
-  h += "<p><a href='/on'>开灯</a> · <a href='/off'>关灯</a> · <a href='/config'>MQTT 配置</a>"
-       " · <a href='/update'>固件升级</a></p>";
+  if (apMode) {
+    h += "<p><a href='/config'>配置 WiFi / MQTT</a></p>";
+    h += "<p style='color:#666'>配置模式：升级与设备控制入口已关闭。</p>";
+  } else {
+    h += "<p><a href='/on'>开灯</a> · <a href='/off'>关灯</a> · <a href='/config'>MQTT 设置</a>"
+         " · <a href='/update'>固件升级</a></p>";
+  }
   web.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -537,9 +559,15 @@ void sendConfigPage() {
   h += "<style>body{font-family:-apple-system,sans-serif;max-width:520px;margin:24px auto;padding:0 16px}"
        "label{display:block;margin:10px 0 4px}input{width:100%;padding:6px;box-sizing:border-box}</style>";
   h += "<h2>配置</h2><form method=POST action='/config'>";
-  h += "<h3>WiFi</h3>";
-  h += "<label>SSID</label><input name=wssid value='" + htmlEsc(cfg.wSsid) + "'>";
-  h += "<label>密码（留空=不改）</label><input name=wpass type=password value=''>";
+  if (apMode) {
+    // WiFi 只在「还没连上网络」时开放配置
+    h += "<h3>WiFi</h3>";
+    h += "<label>SSID</label><input name=wssid value='" + htmlEsc(cfg.wSsid) + "'>";
+    h += "<label>密码</label><input name=wpass type=password value='' placeholder='留空=不改'>";
+  } else {
+    h += "<h3>WiFi</h3><p>当前 <b>" + htmlEsc(cfg.wSsid) + "</b>（已连接）<br>"
+         "<small>要改 WiFi：断电重启，上电后连热点 " AP_SSID " 再配。</small></p>";
+  }
   h += "<h3>MQTT</h3>";
   h += "<label>Broker 地址</label><input name=host value='" + htmlEsc(cfg.host) +
        "' placeholder='192.168.x.x'>";
@@ -620,6 +648,11 @@ void setupWeb() {
     ESP.restart();
   });
 
+  // ---- 以下路由只在「已连上路由器」时注册 ----
+  // 配置热点是开放网络，谁能连上谁就是管理员；在里面暴露固件升级、
+  // 清空配置、设备控制，等于把刷砖入口挂到门口。一律不注册。
+  if (!apMode) {
+
   // 兜底入口：配置改坏时不用拆机，网页一键清空回配置热点
   web.on("/factory", []() {
     prefs.begin("ceil65", false);
@@ -656,7 +689,10 @@ void setupWeb() {
   });
   web.on("/update", HTTP_POST, []() {
     bool ok = !Update.hasError();
-    web.send(200, "text/plain; charset=utf-8", ok ? "升级成功，重启中" : "升级失败");
+    web.send(200, "text/plain; charset=utf-8",
+             ok ? "镜像已写入并切换，正在重启。新固件需自检 "
+                  "15 秒才算生效，这期间断电会自动回滚到旧固件。"
+                : "升级失败，仍运行旧固件，可直接重试。");
     if (ok) { delay(600); ESP.restart(); }
   }, []() {
     HTTPUpload &u = web.upload();
@@ -668,6 +704,17 @@ void setupWeb() {
     } else if (u.status == UPLOAD_FILE_END) {
       if (!Update.end(true)) Update.printError(Serial);
       else Serial.printf("[ota] done %u bytes\n", u.totalSize);
+    }
+  });
+
+  }  // if (!apMode)
+
+  web.onNotFound([]() {
+    if (apMode) {
+      web.send(403, "text/plain; charset=utf-8",
+               "配置模式下只开放 WiFi / MQTT 配置。连上路由器后再访问升级与设备控制。");
+    } else {
+      web.send(404, "text/plain; charset=utf-8", "not found");
     }
   });
 
@@ -803,6 +850,24 @@ void setup() {
   }
 }
 
+// 自检通过 → 确认新固件。在此之前任何复位都会让 bootloader 回滚。
+void otaConfirmIfReady() {
+  const esp_partition_t *run = esp_ota_get_running_partition();
+  if (!run) { Serial.println("[ota] 取运行分区失败"); return; }
+
+  esp_ota_img_states_t st;
+  if (esp_ota_get_state_partition(run, &st) != ESP_OK) {
+    Serial.println("[ota] 取分区状态失败");
+    return;
+  }
+  if (st == ESP_OTA_IMG_PENDING_VERIFY) {
+    esp_err_t e = esp_ota_mark_app_valid_cancel_rollback();
+    Serial.printf("[ota] 新固件自检通过，已确认 err=%d，此后不再回滚\n", (int)e);
+  } else {
+    Serial.printf("[ota] 运行分区状态=%d，无需确认\n", (int)st);
+  }
+}
+
 // ------------------------------------------------------------------ loop
 void loop() {
   ArduinoOTA.handle();
@@ -819,6 +884,13 @@ void loop() {
 
   radarPoll();
   mainsTick();                     // 每 loop 只采一点，不再阻塞 170ms
+
+  // 自检窗口：跑满 OTA_CONFIRM_MS 才确认新固件；在此之前复位/断电都会回滚到旧固件
+  static bool otaConfirmed = false;
+  if (!otaConfirmed && millis() > OTA_CONFIRM_MS) {
+    otaConfirmed = true;
+    otaConfirmIfReady();
+  }
 
   // 稳定跑满 30 秒才认定启动成功，把重启计数清零
   static bool guardCleared = false;
