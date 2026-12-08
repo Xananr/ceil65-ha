@@ -37,6 +37,7 @@
 #include <Preferences.h>
 #include <ESPmDNS.h>
 #include <DNSServer.h>
+#include "logic.h"
 
 // 出厂默认 WiFi 是可选的：有 secrets.h 就用里面的，没有就首次开机进配置热点
 #if __has_include("secrets.h")
@@ -46,35 +47,40 @@
   #define WIFI_PASS  ""
 #endif
 
-#define FW_VERSION "1.0.0"
-#define AP_SSID    "ceil65-setup"
+#define FW_VERSION  "1.1.0"
+#define BUILD_STAMP __DATE__ " " __TIME__
+#define AP_SSID     "ceil65-setup"
 
 // ------------------------------------------------------------------ 引脚
-static const int PIN_COLD = 4;
-static const int PIN_WARM = 5;
-static const int PIN_MAINS = 1;
+using ceil65::PIN_COLD;
+using ceil65::PIN_WARM;
+using ceil65::PIN_MAINS;
 #define RADAR_RX 0
 #define RADAR_TX 3
 #define RADAR_TX_NONE 255
  
 // 雷达 UART 引脚/波特率在运行时可变（HA 里配置），以下是出厂默认值。
-// 不能占用的引脚：1(市电采样)、4/5(冷/暖 PWM)、20/21(USB)，改到这些会被拒绝。
-static const uint32_t RADAR_BAUDS[] = {9600, 19200, 38400, 57600, 115200, 230400, 460800, 921600};
+// 不能占用的引脚：1(市电采样)、4/5(冷/暖 PWM)、11..17(VDD_SPI 与内部 flash)、20/21(USB)。
+#define RADAR_BAUDS ceil65::BAUDS
+static const uint32_t RADAR_BAUD_DEFAULT = 115200;
 
 // ------------------------------------------------------------------ PWM
 static const int CH_COLD = 0;
 static const int CH_WARM = 1;
 static const int PWM_FREQ = 1000;
 static const int PWM_BITS = 10;
-static const int PWM_MAX = (1 << PWM_BITS) - 1;
-static const int CCT_MIN = 2700;
-static const int CCT_MAX = 6500;
+using ceil65::PWM_MAX;
+using ceil65::CCT_MIN;
+using ceil65::CCT_MAX;
 
 // ------------------------------------------------------------------ 市电
-static const int MAINS_N = 200;        // 200 点 @ ~1ms = 200ms 窗口，约 10 个市电周期
+static const int MAINS_N = 200;        // 200 点 @ ~850us = 170ms 窗口，约 8.5 个市电周期
 static const int MAINS_RIPPLE_ON = 40; // mV 峰峰值，高于此认为有市电（可用 HA 里的纹波实体校正）
 static const int MAINS_RIPPLE_OFF = 20;// mV 迟滞下阈，防抖
+static const uint32_t MAINS_STEP_US = 850;
+static const uint32_t MAINS_PERIOD_MS = 3000;
 uint16_t sampBuf[MAINS_N];
+uint32_t sampT[MAINS_N];               // 每点实际时间戳(us)：采样拆到多次 loop，间隔不再等距
 
 // ------------------------------------------------------------------ 运行时状态
 bool  lightOn = true;
@@ -84,13 +90,13 @@ bool  mainsPresent = false;
 float mainsHz = 0.0f;
 int   mainsRipple = 0;
 
-unsigned long lastMainsMs = 0;
 unsigned long lastRadarPokeMs = 0;
 unsigned long radarBytes = 0;
 unsigned long radarLastRxMs = 0;
+unsigned long radarLastByteMs = 0;
 char  radarLine[96];
-int   radarLineLen = 0;
 char  radarLast[96] = "";
+static ceil65::LineReader lr;
 
 // ------------------------------------------------------------------ 配置（NVS）
 struct Cfg {
@@ -192,7 +198,7 @@ void publishAllDiscovery() {
   snprintf(j, sizeof(j),
            "{\"name\":\"雷达 TX 引脚\",\"uniq_id\":\"ceil65_radar_tx\","
            "\"cmd_t\":\"ceil65/radar/tx/set\",\"stat_t\":\"ceil65/radar/tx\","
-           "\"avty_t\":\"ceil65/avail\",\"min\":0,\"max\":21,\"step\":1,\"mode\":\"box\","
+           "\"avty_t\":\"ceil65/avail\",\"min\":0,\"max\":255,\"step\":1,\"mode\":\"box\","
            "\"ic\":\"mdi:export\",\"ent_cat\":\"config\",%s}", dev);
   publishDiscovery("number", "radar_tx", j);
 
@@ -231,13 +237,10 @@ void pwmWrite(int ch, int v) {
 }
 
 void applyLight() {
-  int b = lightOn ? bright : 0;
-  float t = (float)(kelvin - CCT_MIN) / (float)(CCT_MAX - CCT_MIN);
-  if (t < 0) t = 0;
-  if (t > 1) t = 1;
-  float f = b / 255.0f;
-  pwmWrite(CH_COLD, (int)(f * t * PWM_MAX + 0.5f));
-  pwmWrite(CH_WARM, (int)(f * (1 - t) * PWM_MAX + 0.5f));
+  int c = 0, w = 0;
+  ceil65::duty(kelvin, bright, lightOn, &c, &w);   // 越界值在逻辑层夹住
+  pwmWrite(CH_COLD, c);
+  pwmWrite(CH_WARM, w);
 }
 
 void publishLightState() {
@@ -250,65 +253,61 @@ void publishLightState() {
 }
 
 // ------------------------------------------------------------------ 市电采样
-void sampleMains() {
-  unsigned long t0 = micros();
-  for (int i = 0; i < MAINS_N; i++) {
-    sampBuf[i] = (uint16_t)analogReadMilliVolts(PIN_MAINS);
-    delayMicroseconds(850);
-  }
-  unsigned long t1 = micros();
-  float dt_us = (float)(t1 - t0) / (float)(MAINS_N - 1);
+// 1.1.0：改成分片非阻塞采样。原来一次性阻塞 170ms+，
+// 期间雷达 RX 环形缓冲(256B)会溢出、Web 与 MQTT 都会卡。
+static int  sampIdx = 0;
+static unsigned long sampNextUs = 0;
+static bool sampBusy = false;
+static bool mainsBooted = false;
+static unsigned long lastMainsMs = 0;
 
-  uint16_t mn = 65535, mx = 0;
-  uint32_t sum = 0;
-  for (int i = 0; i < MAINS_N; i++) {
-    uint16_t v = sampBuf[i];
-    if (v < mn) mn = v;
-    if (v > mx) mx = v;
-    sum += v;
-  }
-  int mean = (int)(sum / MAINS_N);
-  int ripple = (int)mx - (int)mn;
-  int hyst = ripple / 4;
-  if (hyst < 8) hyst = 8;
+void finishMains() {
+  ceil65::Mains m = ceil65::evalMainsT(sampBuf, sampT, MAINS_N, mainsPresent,
+                                       MAINS_RIPPLE_ON, MAINS_RIPPLE_OFF);
+  mainsRipple = m.ripple;
 
-  bool above = (sampBuf[0] > mean + hyst);
-  int nUp = 0, firstIdx = -1, lastIdx = -1;
-  for (int i = 1; i < MAINS_N; i++) {
-    int v = sampBuf[i];
-    if (!above && v > mean + hyst) {
-      above = true;
-      if (firstIdx < 0) firstIdx = i;
-      lastIdx = i;
-      nUp++;
-    } else if (above && v < mean - hyst) {
-      above = false;
-    }
-  }
-  float hz = 0.0f;
-  if (nUp >= 2 && lastIdx > firstIdx) {
-    float span_s = (float)(lastIdx - firstIdx) * dt_us / 1000000.0f;
-    if (span_s > 0.01f) hz = (float)(nUp - 1) / span_s;
-  }
+  bool changed = (m.present != mainsPresent);
+  mainsPresent = m.present;
+  mainsHz = mainsPresent ? m.hz : 0.0f;
 
-  mainsRipple = ripple;
-
-  bool nowPresent;
-  if (mainsPresent) nowPresent = (ripple >= MAINS_RIPPLE_OFF);
-  else              nowPresent = (ripple >= MAINS_RIPPLE_ON) && (hz > 40.0f) && (hz < 60.0f);
-  mainsHz = nowPresent ? hz : 0.0f;
-
-  if (nowPresent != mainsPresent) {
-    mainsPresent = nowPresent;
-    Serial.printf("[mains] %s ripple=%dmV hz=%.2f\n", mainsPresent ? "ON" : "OFF", ripple, hz);
+  if (changed) {
+    Serial.printf("[mains] %s ripple=%dmV hz=%.2f\n",
+                  mainsPresent ? "ON" : "OFF", m.ripple, m.hz);
     if (mqtt.connected())
       mqtt.publish(topic("mains/state").c_str(), mainsPresent ? "ON" : "OFF", true);
   }
-
   if (mqtt.connected()) {
     char j[96];
-    snprintf(j, sizeof(j), "{\"hz\":%.2f,\"mv\":%d}", hz, ripple);
+    snprintf(j, sizeof(j), "{\"hz\":%.2f,\"mv\":%d}", mainsHz, mainsRipple);
     mqtt.publish(topic("mains/freq").c_str(), j, true);
+  }
+}
+
+// 每 loop 调一次：到点采一个样本就返回，绝不等待
+void mainsTick() {
+  unsigned long nowMs = millis();
+
+  if (!sampBusy) {
+    if (mainsBooted && (nowMs - lastMainsMs) < MAINS_PERIOD_MS) return;
+    sampBusy = true;
+    sampIdx = 0;
+    sampNextUs = micros();
+    return;
+  }
+
+  unsigned long now = micros();
+  if ((long)(now - sampNextUs) < 0) return;      // 还没到下一个采样点
+
+  sampBuf[sampIdx] = (uint16_t)analogReadMilliVolts(PIN_MAINS);
+  sampT[sampIdx]   = (uint32_t)now;
+  sampIdx++;
+  sampNextUs = now + MAINS_STEP_US;
+
+  if (sampIdx >= MAINS_N) {
+    finishMains();
+    sampBusy = false;
+    mainsBooted = true;
+    lastMainsMs = nowMs;
   }
 }
 
@@ -319,12 +318,9 @@ void radarSend(const char *cmd) {
   Radar.print("\r\n");
 }
 
-bool radarPinAllowed(int p) {
-  if (p < 0 || p > 21) return false;
-  if (p == PIN_MAINS || p == PIN_COLD || p == PIN_WARM) return false;
-  if (p == 20 || p == 21) return false;   // USB
-  return true;
-}
+// 白名单只在 logic.h 里维护一份：除了市电/PWM/USB，
+// 还必须封死 GPIO11(VDD_SPI) 与 GPIO12..17(内部 SPI flash)，否则配成 UART 会立即复位。
+bool radarPinAllowed(int p) { return ceil65::pinAllowed(p); }
 
 void radarBegin() {
   Radar.end();
@@ -333,7 +329,8 @@ void radarBegin() {
   Radar.begin(cfg.radarBaud, SERIAL_8N1, cfg.radarRx, tx);
   delay(30);
   while (Radar.available()) Radar.read();
-  radarLineLen = 0;
+  lr.reset();
+  radarLastByteMs = 0;
   Serial.printf("[radar] uart rx=%u tx=%d baud=%lu\n",
                 cfg.radarRx, tx, (unsigned long)cfg.radarBaud);
 }
@@ -362,20 +359,20 @@ void radarPoll() {
     if (c < 0) break;
     radarBytes++;
     radarLastRxMs = millis();
-    if (c == '\n') {
-      radarLine[radarLineLen] = 0;
-      if (radarLineLen > 0 && radarLine[radarLineLen - 1] == '\r') radarLine[--radarLineLen] = 0;
-      for (int i = 0; i < radarLineLen; i++)
-        if ((uint8_t)radarLine[i] < 0x20 || (uint8_t)radarLine[i] > 0x7e) radarLine[i] = '.';
-      if (radarLineLen > 0) {
-        strncpy(radarLast, radarLine, sizeof(radarLast) - 1);
-        Serial.printf("[radar] %s\n", radarLast);
-        if (mqtt.connected()) mqtt.publish(topic("radar/line").c_str(), radarLast, true);
-      }
-      radarLineLen = 0;
-    } else if (radarLineLen < (int)sizeof(radarLine) - 1) {
-      radarLine[radarLineLen++] = (char)c;
+    radarLastByteMs = radarLastRxMs;
+
+    if (lr.feed(c, radarLine, sizeof(radarLine))) {
+      ceil65::safeCopy(radarLast, sizeof(radarLast), radarLine);
+      Serial.printf("[radar] %s\n", radarLast);
+      if (mqtt.connected()) mqtt.publish(topic("radar/line").c_str(), radarLast, true);
     }
+  }
+
+  // 脏数据保护：雷达若发的是二进制，可能长时间不出现 \n。
+  // 1.0.0 会把半个包一直攒在缓冲里，把后续真实行整段吞掉。
+  if (lr.len > 0 && radarLastByteMs && (millis() - radarLastByteMs > 800)) {
+    Serial.printf("[radar] 丢弃无换行残包 %d 字节\n", lr.len);
+    lr.reset();
   }
 }
 
@@ -383,8 +380,8 @@ void radarPoll() {
 void publishRadarCfg() {
   if (!mqtt.connected()) return;
   mqtt.publish(topic("radar/rx").c_str(), String(cfg.radarRx).c_str(), true);
-  mqtt.publish(topic("radar/tx").c_str(),
-               String(cfg.radarTx >= 200 ? RADAR_TX : cfg.radarTx).c_str(), true);
+  // 回读真实值：禁用时就是 255。1.0.0 回读 3（默认 RX 脚），界面与实际不符。
+  mqtt.publish(topic("radar/tx").c_str(), String(cfg.radarTx).c_str(), true);
   mqtt.publish(topic("radar/baud").c_str(), String(cfg.radarBaud).c_str(), true);
 }
 
@@ -397,26 +394,19 @@ void saveRadarCfg() {
 }
 
 void onMqtt(char *t, uint8_t *p, unsigned int len) {
-  char s[80];
+  // HA 的 JSON 可达 82 字节以上（state+brightness+color_mode+color_temp_kelvin），
+  // 1.0.0 用 80 字节缓冲会把 color_temp_kelvin 整段截掉。
+  char s[192];
   unsigned int n = len < sizeof(s) - 1 ? len : sizeof(s) - 1;
   memcpy(s, p, n);
   s[n] = 0;
   String tp(t);
 
   if (tp == "ceil65/light/set") {
-    const char *v;
-    if ((v = strstr(s, "\"state\""))) {
-      if (strstr(v, "OFF")) lightOn = false;
-      else if (strstr(v, "ON")) lightOn = true;
-    }
-    if ((v = strstr(s, "\"brightness\""))) {
-      const char *c = strchr(v, ':');
-      if (c) { int b = atoi(c + 1); if (b >= 0 && b <= 255) bright = b; }
-    }
-    if ((v = strstr(s, "\"color_temp_kelvin\""))) {
-      const char *c = strchr(v, ':');
-      if (c) { int k = atoi(c + 1); if (k >= CCT_MIN && k <= CCT_MAX) kelvin = k; }
-    }
+    ceil65::LightCmd c = ceil65::parseLight(s);
+    if (c.hasState)  lightOn = c.on;
+    if (c.hasBri)    bright  = c.bri;
+    if (c.hasKelvin) kelvin  = c.kelvin;
     applyLight();
     publishLightState();
     return;
@@ -424,12 +414,12 @@ void onMqtt(char *t, uint8_t *p, unsigned int len) {
 
   if (tp == "ceil65/radar/rx/set") {
     int pin = atoi(s);
-    if (radarPinAllowed(pin)) {
+    if (ceil65::pinsCompatible(pin, cfg.radarTx)) {
       cfg.radarRx = (uint8_t)pin;
       saveRadarCfg(); radarBegin(); radarInit(); publishRadarCfg();
       Serial.printf("[radar] RX -> %d\n", pin);
     } else {
-      Serial.printf("[radar] RX %d 被拒绝（占用或越界）\n", pin);
+      Serial.printf("[radar] RX %d 被拒绝（占用/flash/与 TX 同脚）\n", pin);
       publishRadarCfg();
     }
     return;
@@ -440,13 +430,13 @@ void onMqtt(char *t, uint8_t *p, unsigned int len) {
     if (pin == RADAR_TX_NONE) {
       cfg.radarTx = RADAR_TX_NONE;
       saveRadarCfg(); radarBegin(); publishRadarCfg();
-      Serial.println("[radar] TX 已禁用");
-    } else if (radarPinAllowed(pin)) {
+      Serial.println("[radar] TX 已禁用（只收不发）");
+    } else if (ceil65::pinsCompatible(cfg.radarRx, pin)) {
       cfg.radarTx = (uint8_t)pin;
       saveRadarCfg(); radarBegin(); radarInit(); publishRadarCfg();
       Serial.printf("[radar] TX -> %d\n", pin);
     } else {
-      Serial.printf("[radar] TX %d 被拒绝（占用或越界）\n", pin);
+      Serial.printf("[radar] TX %d 被拒绝（占用/flash/与 RX 同脚）\n", pin);
       publishRadarCfg();
     }
     return;
@@ -454,13 +444,12 @@ void onMqtt(char *t, uint8_t *p, unsigned int len) {
 
   if (tp == "ceil65/radar/baud/set") {
     uint32_t b = (uint32_t)strtoul(s, nullptr, 10);
-    bool okBaud = false;
-    for (uint32_t x : RADAR_BAUDS) if (x == b) okBaud = true;
-    if (okBaud) {
+    if (ceil65::baudAllowed(b)) {
       cfg.radarBaud = b;
       saveRadarCfg(); radarBegin(); radarInit(); publishRadarCfg();
       Serial.printf("[radar] baud -> %lu\n", (unsigned long)b);
     } else {
+      Serial.printf("[radar] baud %lu 被拒绝\n", (unsigned long)b);
       publishRadarCfg();
     }
     return;
@@ -501,6 +490,23 @@ void mqttEnsure() {
 }
 
 // ------------------------------------------------------------------ Web
+// 配置值会拼进 HTML 属性，必须转义：SSID/设备名里带 ' 或 < 会破坏页面（存储型 XSS）
+String htmlEsc(const char *s) {
+  String o;
+  if (!s) return o;
+  for (const char *p = s; *p; p++) {
+    switch (*p) {
+      case '<':  o += "&lt;";  break;
+      case '>':  o += "&gt;";  break;
+      case '&':  o += "&amp;"; break;
+      case '"':  o += "&quot;"; break;
+      case '\'': o += "&#39;"; break;
+      default:   o += *p;
+    }
+  }
+  return o;
+}
+
 void sendStatus() {
   String h = "<!doctype html><meta name=viewport content='width=device-width,initial-scale=1'>";
   h += "<style>body{font-family:-apple-system,sans-serif;max-width:520px;margin:24px auto;padding:0 16px;line-height:1.7}</style>";
@@ -512,13 +518,13 @@ void sendStatus() {
     h += "<p>已连接 " + String(cfg.wSsid) + "<br>IP " + WiFi.localIP().toString() +
          "<br>RSSI " + String(WiFi.RSSI()) + " dBm</p>";
   }
-  h += "<p>固件 " + String(FW_VERSION) + "</p>";
+  h += "<p>固件 " + String(FW_VERSION) + " · " + String(BUILD_STAMP) + "</p>";
   h += "<p>灯：" + String(lightOn ? "开" : "关") + " / 亮度 " + String(bright) +
        " / " + String(kelvin) + "K</p>";
   h += "<p>市电：" + String(mainsPresent ? "有" : "无") + " / " + String(mainsHz, 2) +
        " Hz / 纹波 " + String(mainsRipple) + " mV</p>";
   h += "<p>雷达 UART：RX=" + String(cfg.radarRx) + " TX=" +
-       String(cfg.radarTx >= 200 ? -1 : (int)cfg.radarTx) + " @ " +
+       String((int)cfg.radarTx) + (cfg.radarTx >= 200 ? "（只收不发）" : "") + " @ " +
        String(cfg.radarBaud) + "</p>";
   h += "<p>雷达字节：" + String(radarBytes) + "<br>最后一行：" + String(radarLast) + "</p>";
   h += "<p><a href='/on'>开灯</a> · <a href='/off'>关灯</a> · <a href='/config'>MQTT 配置</a>"
@@ -532,19 +538,24 @@ void sendConfigPage() {
        "label{display:block;margin:10px 0 4px}input{width:100%;padding:6px;box-sizing:border-box}</style>";
   h += "<h2>配置</h2><form method=POST action='/config'>";
   h += "<h3>WiFi</h3>";
-  h += "<label>SSID</label><input name=wssid value='" + String(cfg.wSsid) + "'>";
+  h += "<label>SSID</label><input name=wssid value='" + htmlEsc(cfg.wSsid) + "'>";
   h += "<label>密码（留空=不改）</label><input name=wpass type=password value=''>";
   h += "<h3>MQTT</h3>";
-  h += "<label>Broker 地址</label><input name=host value='" + String(cfg.host) + "' placeholder='192.168.x.x'>";
+  h += "<label>Broker 地址</label><input name=host value='" + htmlEsc(cfg.host) +
+       "' placeholder='192.168.x.x'>";
   h += "<label>端口</label><input name=port value='" + String(cfg.port) + "'>";
-  h += "<label>用户名（可空）</label><input name=user value='" + String(cfg.user) + "'>";
-  h += "<label>密码（可空）</label><input name=pass type=password value='" + String(cfg.pass) + "'>";
-  h += "<label>设备名</label><input name=name value='" + String(cfg.name) + "'>";
-  h += "<label>雷达 RX 引脚（0-21）</label><input name=rrx value='" + String(cfg.radarRx) + "'>";
-  h += "<label>雷达 TX 引脚（0-21，255=不发）</label><input name=rtx value='" +
+  h += "<label>用户名（可空）</label><input name=user value='" + htmlEsc(cfg.user) + "'>";
+  // 密码不回显：1.0.0 直接把它写进 value，任何能打开页面的人都能看到明文
+  h += String("<label>MQTT 密码（") + (cfg.pass[0] ? "已设置，留空=不改" : "未设置") +
+       "）</label><input name=pass type=password value=''>";
+  h += "<label>设备名</label><input name=name value='" + htmlEsc(cfg.name) + "'>";
+  h += "<label>雷达 RX 引脚（0-10/18/19；11-17 与 1/4/5/20/21 禁用）</label><input name=rrx value='" +
+       String(cfg.radarRx) + "'>";
+  h += "<label>雷达 TX 引脚（同上，255 = 只收不发）</label><input name=rtx value='" +
        String(cfg.radarTx) + "'>";
   h += "<label>雷达波特率</label><input name=rbaud value='" + String(cfg.radarBaud) + "'>";
-  h += "<p><button type=submit>保存并重启</button></p></form><p><a href='/'>返回</a></p>";
+  h += "<p><button type=submit>保存并重启</button></p></form>";
+  h += "<p><a href='/'>返回</a> · <a href='/factory'>恢复出厂配置</a></p>";
   web.send(200, "text/html; charset=utf-8", h);
 }
 
@@ -552,25 +563,43 @@ void setupWeb() {
   web.on("/", sendStatus);
   web.on("/config", HTTP_GET, sendConfigPage);
   web.on("/config", HTTP_POST, []() {
-    strncpy(cfg.host, web.arg("host").c_str(), sizeof(cfg.host) - 1);
+    // safeCopy 保证末字节为 NUL：1.0.0 的 strncpy(n-1) 在输入超长时不留终止符
+    ceil65::safeCopy(cfg.host, sizeof(cfg.host), web.arg("host").c_str());
     int p = web.arg("port").toInt();
     cfg.port = (p > 0 && p < 65536) ? (uint16_t)p : 1883;
-    strncpy(cfg.user, web.arg("user").c_str(), sizeof(cfg.user) - 1);
-    strncpy(cfg.pass, web.arg("pass").c_str(), sizeof(cfg.pass) - 1);
+    ceil65::safeCopy(cfg.user, sizeof(cfg.user), web.arg("user").c_str());
+    // 密码留空 = 不改，与 WiFi 密码语义一致（页面上已不回显旧值）
+    if (web.arg("pass").length())
+      ceil65::safeCopy(cfg.pass, sizeof(cfg.pass), web.arg("pass").c_str());
     String nm = web.arg("name");
-    if (nm.length()) strncpy(cfg.name, nm.c_str(), sizeof(cfg.name) - 1);
+    if (nm.length()) ceil65::safeCopy(cfg.name, sizeof(cfg.name), nm.c_str());
 
     int rrx = web.arg("rrx").toInt();
     int rtx = web.arg("rtx").toInt();
     uint32_t rb = (uint32_t)web.arg("rbaud").toInt();
-    if (radarPinAllowed(rrx)) cfg.radarRx = (uint8_t)rrx;
-    if (rtx == RADAR_TX_NONE || radarPinAllowed(rtx)) cfg.radarTx = (uint8_t)rtx;
-    for (uint32_t x : RADAR_BAUDS) if (x == rb) cfg.radarBaud = rb;
+
+    // 引脚必须按组合校验：单看一个合法，不代表 RX/TX 不同脚
+    int newRx = ceil65::pinAllowed(rrx) ? rrx : (int)cfg.radarRx;
+    int newTx = (rtx == RADAR_TX_NONE) ? RADAR_TX_NONE
+              : (ceil65::pinAllowed(rtx) ? rtx : (int)cfg.radarTx);
+    if (ceil65::pinsCompatible(newRx, newTx)) {
+      cfg.radarRx = (uint8_t)newRx;
+      cfg.radarTx = (uint8_t)newTx;
+    } else if (ceil65::pinsCompatible(newRx, cfg.radarTx)) {
+      cfg.radarRx = (uint8_t)newRx;
+      Serial.printf("[cfg] TX %d 与 RX %d 冲突，只接受 RX\n", newTx, newRx);
+    } else if (ceil65::pinsCompatible(cfg.radarRx, newTx)) {
+      cfg.radarTx = (uint8_t)newTx;
+      Serial.printf("[cfg] RX %d 与 TX %d 冲突，只接受 TX\n", newRx, newTx);
+    } else {
+      Serial.println("[cfg] 雷达引脚组合非法，保持原值");
+    }
+    if (ceil65::baudAllowed(rb)) cfg.radarBaud = rb;
 
     String wssid = web.arg("wssid");
     String wpass = web.arg("wpass");
-    if (wssid.length()) strncpy(cfg.wSsid, wssid.c_str(), sizeof(cfg.wSsid) - 1);
-    if (wpass.length()) strncpy(cfg.wPass, wpass.c_str(), sizeof(cfg.wPass) - 1);
+    if (wssid.length()) ceil65::safeCopy(cfg.wSsid, sizeof(cfg.wSsid), wssid.c_str());
+    if (wpass.length()) ceil65::safeCopy(cfg.wPass, sizeof(cfg.wPass), wpass.c_str());
 
     prefs.begin("ceil65", false);
     prefs.putString("w_ssid", cfg.wSsid);
@@ -587,6 +616,18 @@ void setupWeb() {
 
     web.send(200, "text/html; charset=utf-8",
              "<meta name=viewport content='width=device-width,initial-scale=1'>已保存，正在重启…");
+    delay(800);
+    ESP.restart();
+  });
+
+  // 兜底入口：配置改坏时不用拆机，网页一键清空回配置热点
+  web.on("/factory", []() {
+    prefs.begin("ceil65", false);
+    prefs.clear();
+    prefs.end();
+    web.send(200, "text/html; charset=utf-8",
+             "<meta name=viewport content='width=device-width,initial-scale=1'>"
+             "已清空配置，重启后进入热点 " AP_SSID "…");
     delay(800);
     ESP.restart();
   });
@@ -667,25 +708,59 @@ bool wifiConnect() {
 }
 
 // ------------------------------------------------------------------ setup
+// 连续异常重启计数：放在 RTC 内存，软复位/OTA 保留，断电清零。
+// 用来兜住「配置本身有害 → 无限重启 → WiFi/OTA 都进不去」这种变砖。
+RTC_NOINIT_ATTR static uint32_t bootGuard;
+RTC_NOINIT_ATTR static uint32_t bootMagic;
+#define BOOT_MAGIC     0xC3116500u
+#define BOOT_GUARD_MAX 4
+
 void setup() {
   Serial.begin(115200);
   delay(200);
-  Serial.printf("\n=== ceil65 HA firmware %s ===\n", FW_VERSION);
+  Serial.printf("\n=== ceil65 HA firmware %s (%s) ===\n", FW_VERSION, BUILD_STAMP);
+
+  if (bootMagic != BOOT_MAGIC) { bootMagic = BOOT_MAGIC; bootGuard = 0; }
+  bootGuard++;
+  Serial.printf("[guard] 本次启动计数 %u/%d\n", bootGuard, BOOT_GUARD_MAX);
+
+  if (bootGuard >= BOOT_GUARD_MAX) {
+    Serial.println("[guard] 连续异常重启，判定配置有害：清空 WiFi/雷达配置，强制进配置热点");
+    prefs.begin("ceil65", false);
+    prefs.remove("w_ssid");
+    prefs.remove("w_pass");
+    prefs.remove("r_rx");
+    prefs.remove("r_tx");
+    prefs.remove("r_baud");
+    prefs.end();
+    bootGuard = 0;
+  }
 
   prefs.begin("ceil65", true);
-  strncpy(cfg.host, prefs.getString("host", "").c_str(), sizeof(cfg.host) - 1);
+  ceil65::safeCopy(cfg.host, sizeof(cfg.host), prefs.getString("host", "").c_str());
   cfg.port = prefs.getUShort("port", 1883);
-  strncpy(cfg.user, prefs.getString("user", "").c_str(), sizeof(cfg.user) - 1);
-  strncpy(cfg.pass, prefs.getString("pass", "").c_str(), sizeof(cfg.pass) - 1);
-  strncpy(cfg.name, prefs.getString("name", "ceil65").c_str(), sizeof(cfg.name) - 1);
+  ceil65::safeCopy(cfg.user, sizeof(cfg.user), prefs.getString("user", "").c_str());
+  ceil65::safeCopy(cfg.pass, sizeof(cfg.pass), prefs.getString("pass", "").c_str());
+  ceil65::safeCopy(cfg.name, sizeof(cfg.name), prefs.getString("name", "ceil65").c_str());
   cfg.radarRx   = prefs.getUChar("r_rx", RADAR_RX);
   cfg.radarTx   = prefs.getUChar("r_tx", RADAR_TX);
-  cfg.radarBaud = prefs.getULong("r_baud", 115200);
-  strncpy(cfg.wSsid, prefs.getString("w_ssid", WIFI_SSID).c_str(), sizeof(cfg.wSsid) - 1);
-  strncpy(cfg.wPass, prefs.getString("w_pass", WIFI_PASS).c_str(), sizeof(cfg.wPass) - 1);
+  cfg.radarBaud = prefs.getULong("r_baud", RADAR_BAUD_DEFAULT);
+  ceil65::safeCopy(cfg.wSsid, sizeof(cfg.wSsid), prefs.getString("w_ssid", WIFI_SSID).c_str());
+  ceil65::safeCopy(cfg.wPass, sizeof(cfg.wPass), prefs.getString("w_pass", WIFI_PASS).c_str());
   prefs.end();
-  if (!radarPinAllowed(cfg.radarRx)) cfg.radarRx = RADAR_RX;
-  if (cfg.radarTx < 200 && !radarPinAllowed(cfg.radarTx)) cfg.radarTx = RADAR_TX_NONE;
+
+  // NVS 里的脏值一律回落到出厂默认，不能带着非法引脚/波特率去开串口
+  if (!ceil65::baudAllowed(cfg.radarBaud)) {
+    Serial.printf("[cfg] NVS 波特率 %lu 非法，回落 %lu\n",
+                  (unsigned long)cfg.radarBaud, (unsigned long)RADAR_BAUD_DEFAULT);
+    cfg.radarBaud = RADAR_BAUD_DEFAULT;
+  }
+  if (!ceil65::pinsCompatible(cfg.radarRx, cfg.radarTx)) {
+    Serial.printf("[cfg] NVS 雷达引脚 rx=%u tx=%u 非法，回落 %d/%d\n",
+                  cfg.radarRx, cfg.radarTx, RADAR_RX, RADAR_TX);
+    cfg.radarRx = RADAR_RX;
+    cfg.radarTx = RADAR_TX;
+  }
   if (cfg.host[0]) Serial.printf("[cfg] mqtt %s:%u\n", cfg.host, cfg.port);
   else             Serial.println("[cfg] MQTT 未配置，浏览器打开 http://<ip>/config");
 
@@ -698,10 +773,12 @@ void setup() {
 
   analogSetPinAttenuation(PIN_MAINS, ADC_11db);
 
+  // 雷达放在 WiFi 之后初始化：wifiConnect() 最长阻塞 25s，
+  // 提前 init 会让 #get al 的 509 字节回包在 256B 环形缓冲里直接溢出。
+  wifiConnect();
   radarBegin();
   radarInit();
 
-  wifiConnect();
   if (!apMode) {
     MDNS.begin(cfg.name);
     ArduinoOTA.setHostname(cfg.name);
@@ -741,10 +818,19 @@ void loop() {
   if (mqtt.connected()) mqtt.loop();
 
   radarPoll();
+  mainsTick();                     // 每 loop 只采一点，不再阻塞 170ms
 
-  if (millis() - lastMainsMs > 3000) {
-    lastMainsMs = millis();
-    sampleMains();
+  // 稳定跑满 30 秒才认定启动成功，把重启计数清零
+  static bool guardCleared = false;
+  if (!guardCleared && millis() > 30000) {
+    bootGuard = 0;
+    guardCleared = true;
+    Serial.println("[guard] 启动稳定，重启计数已清零");
+  }
+
+  static unsigned long lastPubMs = 0;
+  if (millis() - lastPubMs > 3000) {
+    lastPubMs = millis();
     if (mqtt.connected()) {
       mqtt.publish(topic("rssi").c_str(), String(WiFi.RSSI()).c_str(), true);
       mqtt.publish(topic("uptime").c_str(), String(millis() / 1000).c_str(), true);
