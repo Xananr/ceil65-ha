@@ -1,14 +1,14 @@
 {
   "name": "ceil-1677",
-  "version": "1.0.5",
+  "version": "1.0.6",
   "builds": [
     {
       "chipFamily": "ESP32-C3",
       "ota": {
         "path": "firmware.ota.bin",
-        "md5": "dbed7b46d0f65c2ffd6e6c2cb1147ff5",
-        "summary": "ESPHome v1.0.5：新增HA按钮直接发送雷达'#get al\\r\\n'+雷达RX/TX下拉开放全部GPIO0-GPIO21+线性调光gamma1.0+明文API/OTA+网页免密+在线更新",
-        "release_url": "https://github.com/Xananr/ceil65-ha/releases/tag/esphome-ceil-1677-v1.0.5"
+        "md5": "f928dc3441a1bd507fb1a4491f20c12b",
+        "summary": "ESPHome v1.0.6：冷暖光拆成独立亮度实体+GPIO3按原厂LEDC ch1补回补光PWM+雷达默认改RX=GPIO0/TX=GPIO2+保留get al测试按钮与全GPIO下拉+线性gamma1.0",
+        "release_url": "https://github.com/Xananr/ceil65-ha/releases/tag/esphome-ceil-1677-v1.0.6"
       }
     }
   ]
