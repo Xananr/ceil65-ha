@@ -1,14 +1,14 @@
 {
   "name": "ceil-1677",
-  "version": "1.0.2",
+  "version": "1.0.3",
   "builds": [
     {
       "chipFamily": "ESP32-C3",
       "ota": {
         "path": "firmware.ota.bin",
-        "md5": "c79a2dfdab1358e6cd73d19382de9b08",
-        "summary": "ESPNome 固件 v1.0.2：明文API/OTA+网页免密码直连+双色温灯+上电关灯+雷达UART可配+仓库在线更新检查",
-        "release_url": "https://github.com/Xananr/ceil65-ha/releases/tag/esphome-ceil-1677-v1.0.2"
+        "md5": "23eff93fed904b3b510ca48cd61a0e24",
+        "summary": "ESPNome v1.0.3：线性调光(修复gamma死区,对齐原厂10bit)+雷达引脚反推修正(RX=GPIO3/TX=GPIO0)+下拉选项替代255哨兵+明文API/OTA+网页免密+在线更新",
+        "release_url": "https://github.com/Xananr/ceil65-ha/releases/tag/esphome-ceil-1677-v1.0.3"
       }
     }
   ]
