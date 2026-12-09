@@ -33,7 +33,7 @@ HA 里原生自动发现（`_esphomelib._tcp` mDNS），不需要 MQTT broker。
 - ✅ WiFi 运行时可配（**v1.0.7 起不编译任何 SSID/密码**；连不上开 `ceil-1677-setup` 开放热点 + captive portal，凭据存 NVS）
 - ✅ HA 原生自动发现 + 原生 API + OTA（v1.0.1 起均为**明文**，HA 添加设备无需填加密密钥）
   - 注意：明文 API/OTA 意味着同网段任何人可连设备/刷固件，仅适用于可信内网
-- ✅ 在线更新检查：HA 固件更新实体每 6h 或手动点"检查更新"，访问仓库 `manifest.json` 比对 `project.version`，有新版本则显示并安装（md5 强校验，失败回滚）。仓库 `Xananr/ceil65-ha` 已公开作为更新源，固件与 manifest 存于仓库根目录。发新版流程见仓库 README
+- ✅ 在线更新检查：HA 固件更新实体每 6h 或手动点"检查更新"，访问仓库 `manifest.json` 比对 `project.version`，有新版本则显示并安装（md5 强校验，失败回滚）。仓库 `Xananr/ceil65-ha` 已公开作为更新源。**v1.0.9 起源地址改为 `https://fastly.jsdelivr.net/gh/Xananr/ceil65-ha@main/manifest.json`**（`raw.githubusercontent.com` 和 `cdn.jsdelivr.net` 实测 TLS 超时）；HTTP 超时从 4.5s 提到 15s，看门狗 60s。发新版流程见仓库 README
 - ✅ 网页 `/` 状态页、`/config`、`/update`（**v1.0.2 起免密码直连**，无任何认证；仅限可信内网）
 - ✅ 雷达 UART：RX/TX/波特率可在 HA 里热改，收到的行转发到"雷达最后一行"文本实体和日志
   - **v1.0.8 起默认值实测固化为 RX=GPIO6 / TX=GPIO7**（本机是 embedded flash，GPIO6/7 可用）；此前“GPIO6–10 不可用”的排除假设是错的。RX/TX 下拉仍开放全部 GPIO0–GPIO21，TX 保留"禁用(只接收)"。
