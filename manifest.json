@@ -1,14 +1,14 @@
 {
   "name": "ceil-1677",
-  "version": "1.0.8",
+  "version": "1.0.9",
   "builds": [
     {
       "chipFamily": "ESP32-C3",
       "ota": {
         "path": "firmware.ota.bin",
-        "md5": "caea2a074a31a4c5cd02ee1bfec138e3",
-        "summary": "ESPHome v1.0.8：雷达引脚实测固化RX=GPIO6/TX=GPIO7+HA雷达参数调试(范围/延时/光感/阈值/恢复默认)+回读传感器+v1.0.7取消写死WiFi(开放配置热点)+线性gamma1.0+明文API/OTA+网页免密+在线更新",
-        "release_url": "https://github.com/Xananr/ceil65-ha/releases/tag/esphome-ceil-1677-v1.0.8"
+        "md5": "303622c07845df6f432f98825bf415a3",
+        "summary": "ESPHome v1.0.9：更新源改fastly.jsdelivr.net并延长HTTP超时+雷达引脚固化RX=GPIO6/TX=GPIO7+HA雷达参数调试与回读+WiFi运行时可配+线性gamma1.0+明文API/OTA+网页免密",
+        "release_url": "https://github.com/Xananr/ceil65-ha/releases/tag/esphome-ceil-1677-v1.0.9"
       }
     }
   ]
