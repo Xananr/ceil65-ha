@@ -6,7 +6,9 @@
 
 ## 当前固件：ESPHome（ceil-1677）
 
-本仓库根目录的 `firmware.factory.bin` / `firmware.ota.bin` 与 `manifest.json` 是 **ESPNome 固件**，设备名 `ceil-1677`，上电强制关灯。下方大段内容是最初 Arduino/MQTT 固件的历史记录。
+本仓库根目录的 `firmware.factory.bin` / `firmware.ota.bin` 与 `manifest.json` 是 **ESPNome 固件**，设备名 `ceil-1677`，上电强制关灯。当前版本 **1.0.1**。下方大段内容是最初 Arduino/MQTT 固件的历史记录。
+
+**v1.0.1 起 API 与 OTA 均为明文**：HA 添加 `ceil-1677` 时不再弹"输入加密密钥"，直接配对即可；OTA 上传也不再需要 key。代价是同网段任何人都能连接设备/刷固件，仅适用于可信内网。网页 `/update` 仍有 digest 认证（用户 `ceil-1677`）。
 
 - 首次串口烧录用 `firmware.factory.bin`（含 bootloader + 分区表）。
 - 从 Arduino 固件 OTA 升级可用 `firmware.ota.bin`；注意旧分区表 app 槽只有 1.25MB，升级后仍是旧表。要换新表必须串口烧 factory。
