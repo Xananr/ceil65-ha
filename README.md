@@ -6,9 +6,13 @@
 
 ## 当前固件：ESPHome（ceil-1677）
 
-本仓库根目录的 `firmware.factory.bin` / `firmware.ota.bin` 与 `manifest.json` 是 **ESPNome 固件**，设备名 `ceil-1677`，上电强制关灯。当前版本 **1.0.2**。下方大段内容是最初 Arduino/MQTT 固件的历史记录。
+本仓库根目录的 `firmware.factory.bin` / `firmware.ota.bin` 与 `manifest.json` 是 **ESPNome 固件**，设备名 `ceil-1677`，上电强制关灯。当前版本 **1.0.3**。下方大段内容是最初 Arduino/MQTT 固件的历史记录。
 
 **v1.0.1 起 API 与 OTA 均为明文**：HA 添加 `ceil-1677` 时不再弹"输入加密密钥"，直接配对即可；OTA 上传也不再需要 key。代价是同网段任何人都能连接设备/刷固件，仅适用于可信内网。**v1.0.2 起网页 `/` `/config` `/update` 也免密码直连**（此前自作主张加的 digest 认证已移除），同样仅限可信内网。
+
+**v1.0.3 修复两项**：
+1. **调光线性化**：原厂 NuttX LEDC duty 掩码 `0x3ff`=10bit 线性（1024 级），ESPNome 默认 gamma 2.8 导致低亮度死区（网页亮度 31→实际 duty 22/8191≈0.3%，肉眼灭；34 才微微亮）。改 `gamma_correct: 1.0` 恢复线性，分度只比原厂更细（LEDC 13bit）。
+2. **雷达引脚反推修正**：按 WROOM-02 datasheet + 现场接线记录，排除 flash(6-10)/市电(1)/PWM(4/5)/烧录(20/21)/未引出(11-17) 后，物理可用仅 0/3/18/19。默认改为 **RX=GPIO3 / TX=GPIO0**（雷达 TX→ESP RX 交叉）；HA 里由 number(0-21 / 0-255) 改为 select 下拉，TX 的"禁用(只接收)"代替荒唐的 255 引脚号。**引脚方向仍属推断，未实测收到雷达数据，可在 HA 内切换验证。**
 
 - 首次串口烧录用 `firmware.factory.bin`（含 bootloader + 分区表）。
 - 从 Arduino 固件 OTA 升级可用 `firmware.ota.bin`；注意旧分区表 app 槽只有 1.25MB，升级后仍是旧表。要换新表必须串口烧 factory。
