@@ -4,7 +4,35 @@
 
 原始固件是 NuttX + WAMR AOT（非 ESP-IDF），无法直接改配置；本仓库是从 4MB 原厂备份反推引脚与串口协议后重写的固件。
 
-## 功能
+## 当前固件：ESPHome（ceil-1677）
+
+本仓库根目录的 `firmware.factory.bin` / `firmware.ota.bin` 与 `manifest.json` 是 **ESPNome 固件**，设备名 `ceil-1677`，上电强制关灯。下方大段内容是最初 Arduino/MQTT 固件的历史记录。
+
+- 首次串口烧录用 `firmware.factory.bin`（含 bootloader + 分区表）。
+- 从 Arduino 固件 OTA 升级可用 `firmware.ota.bin`；注意旧分区表 app 槽只有 1.25MB，升级后仍是旧表。要换新表必须串口烧 factory。
+
+### 在线更新检查（本仓库即更新源）
+
+设备内 `update` 实体每 6 小时（或 HA 里手动点"检查更新"）访问本仓库的
+`https://raw.githubusercontent.com/Xananr/ceil65-ha/main/manifest.json`，与固件内编译的
+`project.version` 做**字符串相等**比对：
+
+- 相等 → "已是最新"，不提示。
+- 不等 → HA 出现可更新提示，点"安装"后从 `manifest.builds[].ota.path`（相对路径，指向本仓库的
+  `firmware.ota.bin`）下载，用 `ota.md5` 强校验后刷入，失败自动回滚。
+
+**发布新版的固定流程**（改一处漏一处就会导致检查失效）：
+
+1. 改 `ceil65.yaml` 的 `esphome.project.version`（纯数字点分，如 `1.0.1`）。
+2. `esphome compile ceil65.yaml` 重新编译。
+3. 把新 `firmware.factory.bin` / `firmware.ota.bin` 覆盖到仓库根目录。
+4. 改 `manifest.json`：`version` 改成与步骤 1 完全相同的字符串；`ota.md5` 改成
+   `md5 -q firmware.ota.bin` 的实测值；`path` 保持 `firmware.ota.bin`。
+5. push 后设备下次检查即可发现新版本。
+
+HTTPS 拉取依赖 ESP-IDF CA 证书包（http_request 自动启用）+ SNTP 校时，否则证书有效期校验失败。
+
+## 功能（以下为最初 Arduino/MQTT 固件记录）
 
 | 功能 | 状态 |
 |---|---|
